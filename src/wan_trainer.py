@@ -19,9 +19,9 @@ import pytorch_lightning as pl
 from peft import LoraConfig, inject_adapter_in_model, get_peft_model_state_dict, set_peft_model_state_dict
 
 from diffusers import WanImageToVideoPipeline, AutoencoderKLWan
-from wan22_flow_match_utils import FlowMatchSchedulerWan, wan22_sample_batched
+from wan22_flow_match_utils import FlowMatchSchedulerWan, pose_conditioned_wan22_sample_batched
 
-from reward_model_pretrain.reward_models import MotionRewardModel
+from reward_models import CamWarpReward, rand_cam_pose_sampling
 from utils import log_hist, sft_grad_norm_log_from_grads, aw_sft_grad_norm_log_from_grads, layer_grad_norm_mean_ratio
 from utils import _downsample_btchw
 from collections import defaultdict
@@ -84,10 +84,9 @@ def flow_match_sft_loss_wan_vec(scheduler: FlowMatchSchedulerWan,
     return loss_vec
 
 
-class NADFTrainerWAN(pl.LightningModule):
+class TrainerWAN(pl.LightningModule):
     """
-    NADF for WAN2.2 (TI2V-5B Diffusers).
-    Key difference vs SVD NADF: buffer stores LATENTS (not pixels) for feasibility at 704x1280.
+    Trainer for WAN2.2 (TI2V-5B Diffusers).
     """
 
     def __init__(self, config):
@@ -151,6 +150,7 @@ class NADFTrainerWAN(pl.LightningModule):
         total_params = sum(p.numel() for p in self.trainable_params)
         print(f"Total trainable LoRA parameters: {total_params/1e6:.3f} M")
 
+        # TODO: Add camera pose conditional module
         self._lora_param_names = []
         for name, p in self.denoiser.named_parameters():
             if not p.requires_grad:
@@ -170,34 +170,23 @@ class NADFTrainerWAN(pl.LightningModule):
             p.register_hook(_make_hook(name))
 
     def _initialize_reward_models(self):
-        self.motion_reward_model = MotionRewardModel(self.config.ic_reward_model_config, self.config.lc_reward_model_config)
+        self.reward_model = CamWarpReward(self.config.reward_model_config)
 
-        self.ic_reward_weight = float(getattr(self.config, "ic_reward_model_config", {}).get("reward_weight", 1.0))
-        self.lc_reward_weight = float(getattr(self.config, "lc_reward_model_config", {}).get("reward_weight", 1.0))
-        self.train_ic_reward = self.config.train_reward_models and self.ic_reward_weight > 0.0
-        self.train_lc_reward = self.config.train_reward_models and self.lc_reward_weight > 0.0
+        self.pixel_mse_weight = float(getattr(self.config, "pixel_mse_reward_weight", 1.))
+        self.pose_angle_weight = float(getattr(self.config, "pose_angle_reward_weight", 1.))
+        
+        self.reward_model.freeze_params()
+        self.reward_model.eval()
 
-        if self.config.train_reward_models:
-            if self.train_ic_reward:
-                self.motion_reward_model.ic_reward_model.unfreeze_params()
-            if self.train_lc_reward:
-                self.motion_reward_model.lc_reward_model.unfreeze_params()
-        else:
-            self.motion_reward_model.freeze_params()
-
-        self.motion_reward_model.eval()
-
-        self.motion_reward_ema = None
+        self.reward_ema = None
         if getattr(self.config, "reward_model_ema", True):
             from torch_ema import ExponentialMovingAverage
             params = []
             if self.train_ic_reward:
-                params += self.motion_reward_model.ic_reward_model.get_trainable_params()
-            if self.train_lc_reward:
-                params += self.motion_reward_model.lc_reward_model.get_trainable_params()
+                params += self.reward_model.get_trainable_params()
             if len(params) > 0:
                 decay = float(getattr(self.config, "reward_model_ema_decay", 0.999))
-                self.motion_reward_ema = ExponentialMovingAverage(params, decay=decay)
+                self.reward_ema = ExponentialMovingAverage(params, decay=decay)
 
     def _initialize_buffer(self):
         self.buffer_size = int(self.config.buffer_size)
@@ -216,27 +205,26 @@ class NADFTrainerWAN(pl.LightningModule):
         self.buffer_variables = [
             "prompts",                  # list[str] length B
             "prompt_embeds",            # (B, seq, dim)
+            "real_pose",                # (B, T, 4, 4)
             "real_latents",             # (B, z, Tz, Hz, Wz)
             "cond_latents",             # (B, z, Tz, Hz, Wz)
             "real_video",               # (B, c, T, H, W)
+            "target_pose",              # (B, T, 4, 4)
+            "warped_video",             # (B, c, T, H, W)
             "fake_video",               # (P, B, c, T, H, W)
             "fake_latents",             # (P, B, z, Tz, Hz, Wz)
             "fake_ave_rewards",         # (P, B)
-            "fake_ic_rewards",          # (P, B)
-            "fake_lc_rewards",          # (P, B)
+            "fake_mse_rewards",          # (P, B)
+            "fake_angle_rewards",        # (P, B)
             "fake_advantage",           # (P, B)
             "unweighted_fake_advantage", # (P, B)
-            "real_advantage",           # (B,)
-            "real_ave_rewards",         # (B,)
-            "real_ic_rewards",          # (B,)
-            "real_lc_rewards",          # (B,)
         ]
 
         self.buffer = {k: None for k in self.buffer_variables}
 
     def _flush_unet_optimizer_if_needed(self, batch_idx: int):
         """
-        If buffer ends mid-accumulation, force an optimizer step like svd_nadf.
+        If buffer ends mid-accumulation, force an optimizer step
         """
         accum_steps = int(getattr(self.config, "accum_grad_steps", 1))
         accum_steps = max(1, accum_steps)
@@ -266,8 +254,8 @@ class NADFTrainerWAN(pl.LightningModule):
         self.wan_pipe.to(self.device)
         self.denoiser.to(self.device).train()
 
-        self.motion_reward_model.to(device=self.device, dtype=torch.float32)
-        self.motion_reward_model.eval()
+        self.reward_model.to(device=self.device, dtype=torch.float32)
+        self.reward_model.eval()
 
         if getattr(self, "motion_reward_ema", None) is not None:
             for sp in self.motion_reward_ema.shadow_params:
@@ -289,7 +277,7 @@ class NADFTrainerWAN(pl.LightningModule):
         # Param group 1/2: reward models (optional)
         if self.train_ic_reward:
             param_groups.append(dict(
-                params=self.motion_reward_model.ic_reward_model.get_trainable_params(),
+                params=self.reward_model.ic_reward_model.get_trainable_params(),
                 lr=float(getattr(self.config, "ic_reward_model_lr", self.config.lr)),
                 betas=(float(getattr(self.config, "ic_reward_model_beta1", self.config.beta1)),
                        float(getattr(self.config, "ic_reward_model_beta2", self.config.beta2))),
@@ -297,7 +285,7 @@ class NADFTrainerWAN(pl.LightningModule):
             ))
         if self.train_lc_reward:
             param_groups.append(dict(
-                params=self.motion_reward_model.lc_reward_model.get_trainable_params(),
+                params=self.reward_model.lc_reward_model.get_trainable_params(),
                 lr=float(getattr(self.config, "lc_reward_model_lr", self.config.lr)),
                 betas=(float(getattr(self.config, "lc_reward_model_beta1", self.config.beta1)),
                        float(getattr(self.config, "lc_reward_model_beta2", self.config.beta2))),
@@ -332,8 +320,8 @@ class NADFTrainerWAN(pl.LightningModule):
         checkpoint["state_dict"] = {f"denoiser.{k}": v.cpu() for k, v in lora_sd.items()}
 
         if getattr(self.config, "train_reward_models", False):
-            rm_sd = self.motion_reward_model.state_dict()
-            checkpoint["motion_reward_state_dict"] = {f"motion_reward_model.{k}": v.cpu() for k, v in rm_sd.items()}
+            rm_sd = self.reward_model.state_dict()
+            checkpoint["motion_reward_state_dict"] = {f"reward_model.{k}": v.cpu() for k, v in rm_sd.items()}
 
         if hasattr(self, "config"):
             import yaml
@@ -362,7 +350,7 @@ class NADFTrainerWAN(pl.LightningModule):
                            timestep: torch.Tensor = None):
         """
         input_latents: (B, z, Tz, Hz, Wz) normalized
-        cond_latents:  (B, z, Tz, Hz, Wz) normalized, first frame condition encoded as in pipeline
+        cond_latents:  (B, z, Tz, Hz, Wz) normalized
         prompt_embeds: (B, seq, dim)
         Returns:
           loss_vec: (B,)
@@ -389,8 +377,7 @@ class NADFTrainerWAN(pl.LightningModule):
         num_latent_frames = cond_latents.shape[2]
         latent_h, latent_w = cond_latents.shape[3], cond_latents.shape[4]
 
-        first_frame_mask = torch.ones(1, 1, num_latent_frames, latent_h, latent_w, dtype=torch.float32, device=self.device)
-        first_frame_mask[:, :, 0] = 0
+        # TODO: how to integrate the cond_latents for V2V finetuning
 
         latent_model_input = (1 - first_frame_mask) * cond_latents + first_frame_mask * noisy_latents
         latent_model_input = latent_model_input.to(transformer_dtype)
@@ -430,8 +417,8 @@ class NADFTrainerWAN(pl.LightningModule):
         """
         if getattr(self, "motion_reward_ema", None) is not None and getattr(self.config, "reward_model_use_ema_for_diffusion", True):
             with self.motion_reward_ema.average_parameters():
-                return self.motion_reward_model(sample_video_01_btc_hw)
-        ic, lc, ave = self.motion_reward_model(sample_video_01_btc_hw)
+                return self.reward_model(sample_video_01_btc_hw)
+        ic, lc, ave = self.reward_model(sample_video_01_btc_hw)
         return ic.reshape(-1), lc.reshape(-1), ave.reshape(-1)
 
     def compute_advantage(self, rewards: torch.Tensor):
@@ -515,9 +502,10 @@ class NADFTrainerWAN(pl.LightningModule):
         batch: dict from dataset
           - batch["video"]: (B,T,C,H,W) in [-1,1]
           - batch["prompt"]: list[str] (or str)
+          - batch["pose"]: (B,T,4,4)
         """
         video = batch["video"].to(self.device, non_blocking=True).to(self.torch_dtype)
-        prompt = batch["prompt"]
+        prompt, real_pose = batch["prompt"], batch["pose"]
         if isinstance(prompt, str):
             prompts = [prompt] * video.shape[0]
         else:
@@ -558,6 +546,9 @@ class NADFTrainerWAN(pl.LightningModule):
             dim=2,
         )  # (B,C,T,H,W)
         cond_latents = self._encode_video_to_latents(video_condition.permute(0, 2, 1, 3, 4).contiguous())
+
+        # sample random target pose given real video pose
+        target_pose = rand_cam_pose_sampling(real_pose)
 
         total_p = int(self.config.num_sample_videos_per_prompt)
         group_p = int(getattr(self.config, "sample_collect_group_size", total_p))
@@ -602,10 +593,11 @@ class NADFTrainerWAN(pl.LightningModule):
 
                 image_01_bchw = ((first + 1.0) * 0.5).clamp(0, 1).to(dtype=torch.float32)
 
-                fake_video_01 = wan22_sample_batched(
+                fake_video_01 = pose_conditioned_wan22_sample_batched(
                     pipe=self.wan_pipe,
                     image_01_bchw=image_01_bchw,
                     prompts=prompts,
+                    pose=target_pose,
                     negative_prompt=neg_prompt,
                     num_frames=num_frames,
                     height=height,
@@ -658,7 +650,7 @@ class NADFTrainerWAN(pl.LightningModule):
         
         fake_adv, unweighted_adv = self.compute_advantage(fake_ave_rewards)
 
-        # compute real_advantage (hinge) for asymmetric_grpo, like svd_nadf
+        # compute real_advantage (hinge) for asymmetric_grpo
         adv_clip = float(getattr(self.config, "adv_clip_max", 10.0))
         fake_mean_reward = fake_ave_rewards.float().mean(dim=0)           # (B,)
         real_advantage = (real_ave_reward.float() - fake_mean_reward).clamp(min=0.0, max=adv_clip)
@@ -669,6 +661,8 @@ class NADFTrainerWAN(pl.LightningModule):
             "prompts": prompts,  # list[str]
             "prompt_embeds": prompt_embeds,
             "real_video": real_video_buf_01,
+            "real_pose": real_pose,
+            "target_pose": target_pose,
             "fake_video": fake_videos_buf_01,
             "real_latents": real_latents,
             "cond_latents": cond_latents,
@@ -685,12 +679,12 @@ class NADFTrainerWAN(pl.LightningModule):
         }
 
     # ---------------------------
-    # buffer mechanics (copied structure from svd_nadf)
+    # buffer mechanics
     # ---------------------------
     @torch.no_grad()
     def recompute_buffer(self, chunk_id: int):
         self.denoiser.eval()
-        self.motion_reward_model.eval()
+        self.reward_model.eval()
 
         zero_based_chunk = chunk_id - 1
         datamodule = self.trainer.datamodule
@@ -709,7 +703,7 @@ class NADFTrainerWAN(pl.LightningModule):
         processing_batch_size = int(self.config.batch_size)
 
         from torch.utils.data import DataLoader
-        from utils import ListSampler  # from wan22_nadf/src/utils.py
+        from utils import ListSampler
 
         if not hasattr(self, "_recompute_sampler"):
             self._recompute_sampler = ListSampler([])
@@ -806,7 +800,7 @@ class NADFTrainerWAN(pl.LightningModule):
         return prompts, prompt_embeds, real_latents, cond_latents, fake_latents, fake_adv, fake_ic, fake_lc, fake_ave, real_adv, real_ic, real_lc, real_ave
 
     # ---------------------------
-    # training loop (manual opt, structure from svd_nadf)
+    # training loop
     # ---------------------------
     def _ds_set_boundary(self, is_boundary: bool):
         engine = getattr(self.trainer.strategy, "model", None)
@@ -851,116 +845,6 @@ class NADFTrainerWAN(pl.LightningModule):
         vid_btchw = vid_bcthw.permute(0, 2, 1, 3, 4).contiguous()
         return vid_btchw
 
-    def train_motion_reward_model_from_buffer(self):
-        """
-        Reward-model GAN update (parity with svd_nadf), but using latent-buffer:
-        - sample real_latents and fake_latents from buffer
-        - decode to pixels [0,1]
-        - train reward discriminators with BCE logits
-        """
-        opt = self.optimizers()
-        opt = opt[0] if isinstance(opt, (list, tuple)) else opt
-
-        self.motion_reward_model.to(self.device)
-        self.motion_reward_model.train()
-
-        # buffer lists
-        buf_real = self.buffer["real_video"]   # list of (B, T, C, H, W) in [0, 1]
-        buf_fake = self.buffer["fake_video"]   # list of (P, B, T, C, H, W) in [0, 1]
-        num_buf_batches = len(buf_real)
-
-        # how many RM steps per buffer (same logic as svd_nadf)
-        unet_accum = max(1, int(getattr(self.config, "accum_grad_steps", 1)))
-        unet_opt_steps_per_buffer = int(math.ceil(self.buffer_update_frequency / float(unet_accum)))
-
-        d_to_g = float(getattr(self.config, "reward_model_d_to_g", 1.0))
-        rm_steps = int(round(d_to_g * unet_opt_steps_per_buffer))
-        rm_steps = max(1, rm_steps)
-
-        K = max(1, int(getattr(self.config, "reward_model_batch_multiplier", 1)))
-        
-        for step in range(rm_steps):
-            idxs = torch.randint(0, num_buf_batches, (K,), device=self.device).tolist()
-
-            real_vid_list = []
-            fake_vid_list = []
-
-            for j, bi in enumerate(idxs):
-                real_b = buf_real[bi].to(self.device, non_blocking=True).float()     # (B,z,T,H,W)
-                fake_b = buf_fake[bi]                                                # (P,B,z,T,H,W)
-                p = (step + j) % fake_b.shape[0]
-                fake_sel = fake_b[p].to(self.device, non_blocking=True).float()      # (B,z,T,H,W)
-                real_vid_list.append(real_b)
-                fake_vid_list.append(fake_sel)
-
-            real_vid = torch.cat(real_vid_list, dim=0)
-            fake_vid = torch.cat(fake_vid_list, dim=0)
-
-            opt.zero_grad(set_to_none=True)
-            ic_loss = torch.tensor(0.0, device=self.device)
-            if getattr(self, "train_ic_reward", False):
-                _, ic_logits_real = self.motion_reward_model.ic_reward_model(real_vid)
-                ic_loss_real = F.binary_cross_entropy_with_logits(ic_logits_real.float(), torch.ones_like(ic_logits_real).float())
-                if getattr(self.config, "use_deepspeed", False):
-                    self._ds_set_boundary(False)
-                self.manual_backward(self.ic_reward_weight * ic_loss_real)
-
-                _, ic_logits_fake = self.motion_reward_model.ic_reward_model(fake_vid)
-                ic_loss_fake = F.binary_cross_entropy_with_logits(ic_logits_fake.float(), torch.zeros_like(ic_logits_fake).float())
-                if getattr(self.config, "use_deepspeed", False):
-                    self._ds_set_boundary(False)
-                self.manual_backward(self.ic_reward_weight * ic_loss_fake)
-
-                ic_loss = ic_loss_real + ic_loss_fake
-                if self.global_rank == 0 and self.config.debug_mode:
-                    print('step', step, 'ic_loss_real', ic_loss_real.item(), 'ic_loss_fake', ic_loss_fake.item())
-                    print('step', step, 'ic_logits_real', ic_logits_real.mean().item(), 'ic_logits_fake', ic_logits_fake.mean().item())
-
-            lc_loss = torch.tensor(0.0, device=self.device)
-            if getattr(self, "train_lc_reward", False):
-                _, lc_logits_real = self.motion_reward_model.lc_reward_model(real_vid)
-                lc_loss_real = F.binary_cross_entropy_with_logits(lc_logits_real.float(), torch.ones_like(lc_logits_real).float())
-                if getattr(self.config, "use_deepspeed", False):
-                    self._ds_set_boundary(False)
-                self.manual_backward(self.lc_reward_weight * lc_loss_real)
-
-                _, lc_logits_fake = self.motion_reward_model.lc_reward_model(fake_vid)
-                lc_loss_fake = F.binary_cross_entropy_with_logits(lc_logits_fake.float(), torch.zeros_like(lc_logits_fake).float())
-                if getattr(self.config, "use_deepspeed", False):
-                    self._ds_set_boundary(True)
-                self.manual_backward(self.lc_reward_weight * lc_loss_fake)
-
-                lc_loss = lc_loss_real + lc_loss_fake
-                if self.global_rank == 0 and self.config.debug_mode:
-                    print('step', step, 'lc_loss_real', lc_loss_real.item(), 'lc_loss_fake', lc_loss_fake.item())
-                    print('step', step, 'lc_logits_real', lc_logits_real.mean().item(), 'lc_logits_fake', lc_logits_fake.mean().item())
-                
-            loss = ic_loss + lc_loss
-            self.clip_gradients(opt, gradient_clip_val=float(getattr(self.config, "gradient_clip", 1.0)), gradient_clip_algorithm="norm")
-            opt.step()
-            self.d_step += 1
-            if getattr(self, "motion_reward_ema", None) is not None:
-                self.motion_reward_ema.update()
-
-            # log
-            lr_groups = [pg["lr"] for pg in opt.param_groups]
-            lr_ic = lr_groups[1] if getattr(self, "train_ic_reward", False) else 0.0
-            lr_lc = (lr_groups[2] if (getattr(self, "train_ic_reward", False) and getattr(self, "train_lc_reward", False))
-                    else (lr_groups[1] if getattr(self, "train_lc_reward", False) else 0.0))
-
-            self.log("train_motion_reward_model_loss", loss.detach(), on_step=True, on_epoch=True, prog_bar=False, sync_dist=True, batch_size=real_vid.size(0))
-            self.log("train_motion_reward_model_loss_ic", ic_loss.detach(), on_step=True, on_epoch=True, prog_bar=False, sync_dist=True, batch_size=real_vid.size(0))
-            self.log("train_motion_reward_model_loss_lc", lc_loss.detach(), on_step=True, on_epoch=True, prog_bar=False, sync_dist=True, batch_size=real_vid.size(0))
-            self.log("train_motion_reward_model_ic_lr", torch.tensor(lr_ic, device=self.device), on_step=True, on_epoch=False, prog_bar=False, sync_dist=True, batch_size=real_vid.size(0))
-            self.log("train_motion_reward_model_lc_lr", torch.tensor(lr_lc, device=self.device), on_step=True, on_epoch=False, prog_bar=False, sync_dist=True, batch_size=real_vid.size(0))
-
-        torch.cuda.empty_cache()
-        gc.collect()
-        
-        self.motion_reward_model.eval()
-        if dist.is_available() and dist.is_initialized():
-            dist.barrier()
-
     def training_step(self, batch, batch_idx):
         opt = self.optimizers()
         opt = opt[0] if isinstance(opt, (list, tuple)) else opt
@@ -968,7 +852,7 @@ class NADFTrainerWAN(pl.LightningModule):
         accum_steps = int(getattr(self.config, "accum_grad_steps", 1))
         accum_steps = max(1, accum_steps)
 
-        # gradnorm logging toggle (parity with svd_nadf)
+        # gradnorm logging toggle
         is_first_micro = ((batch_idx % accum_steps) == 0)
         every = int(getattr(self.config, "log_grad_norm_every_steps", 0))
         do_grad_norm_log = (every > 0) and is_first_micro and (self.global_step % every == 0)
@@ -1100,12 +984,8 @@ class NADFTrainerWAN(pl.LightningModule):
     def on_train_batch_end(self, outputs, batch, batch_idx):
         # end of buffer (all passes)
         if (batch_idx + 1) % self.buffer_update_frequency == 0:
-            # flush any pending accumulation before changing buffer (parity with svd_nadf)
+            # flush any pending accumulation before changing buffer
             self._flush_unet_optimizer_if_needed(batch_idx)
-
-            # reward model training from current buffer (parity with svd_nadf)
-            if getattr(self.config, "train_reward_models", False):
-                self.train_motion_reward_model_from_buffer()
 
             sampler = self.trainer.datamodule.sampler
             num_chunks = max(1, sampler.num_chunks)
@@ -1222,9 +1102,9 @@ class NADFTrainerWAN(pl.LightningModule):
             rm_sd = {}
             sd = ckpt["motion_reward_state_dict"]
             for k, v in sd.items():
-                if k.startswith("motion_reward_model."):
-                    rm_sd[k[len("motion_reward_model."):]] = v
-            model.motion_reward_model.load_state_dict(rm_sd, strict=True)
+                if k.startswith("reward_model."):
+                    rm_sd[k[len("reward_model."):]] = v
+            model.reward_model.load_state_dict(rm_sd, strict=True)
 
         # load EMA for reward model if present
         if "motion_reward_ema_state" in ckpt and getattr(model, "motion_reward_ema", None) is not None:
@@ -1243,9 +1123,9 @@ class NADFTrainerWAN(pl.LightningModule):
             raw = checkpoint["motion_reward_state_dict"]
             rm_sd = {}
             for k, v in raw.items():
-                if k.startswith("motion_reward_model."):
-                    rm_sd[k[len("motion_reward_model."):]] = v
-            self.motion_reward_model.load_state_dict(rm_sd, strict=False)
+                if k.startswith("reward_model."):
+                    rm_sd[k[len("reward_model."):]] = v
+            self.reward_model.load_state_dict(rm_sd, strict=False)
 
         # restore EMA (also saved separately)
         if "motion_reward_ema_state" in checkpoint and getattr(self, "motion_reward_ema", None) is not None:

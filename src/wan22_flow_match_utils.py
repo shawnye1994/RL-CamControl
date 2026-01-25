@@ -230,3 +230,9 @@ def wan22_sample_batched(
     video_bcthw = pipe.vae.decode(latents, return_dict=False)[0]
     video_btchw = pipe.video_processor.postprocess_video(video_bcthw, output_type="pt")
     return video_btchw
+
+
+# TODO: create function for pose-conditioned WAN22 TI2V model
+def pose_conditioned_wan22_sample_batched():
+    video_btchw = None
+    return video_btchw

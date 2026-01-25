@@ -15,7 +15,7 @@ from utils import (
     ManualLoRACallback,
     ManualModelCheckpoint,
 )
-from nadf_wan_trainer import NADFTrainerWAN
+from wan_trainer import TrainerWAN
 from deepspeed_strategy import create_deepspeed_strategy
 
 try:
@@ -129,7 +129,7 @@ def main():
 
     config.iterations_per_epoch = len(data_module.train_dataloader())
 
-    model = NADFTrainerWAN(config)
+    model = TrainerWAN(config)
 
     callbacks = [
         best_callback,

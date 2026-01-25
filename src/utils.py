@@ -119,10 +119,12 @@ class VideoDataset(Dataset):
         self,
         videos_root_dir='wisa80k/collision',
         video_prompt_json_file='train_wisa_80k_videos_prompts.json',
+        videos_pose_npy_dir='wisa80k_pose',
         target_vid_size=(24, 576, 1024),
         vid_data_type='mp4'
     ):
         self.videos_root_dir = videos_root_dir
+        self.videos_pose_npy_dir = videos_pose_npy_dir
         self.target_vid_size = target_vid_size
         self.vid_data_type = vid_data_type
 
@@ -134,8 +136,9 @@ class VideoDataset(Dataset):
             video_name = item["video_name"]
             prompt = item["captions"]
             video_path = os.path.join(videos_root_dir, video_name)
+            pose_path = os.path.join(videos_pose_npy_dir, video_name.split('.')[0]+'.npy')
             self.samples.append(
-                {"video_path": video_path, "prompt": prompt}
+                {"video_path": video_path, "prompt": prompt, "pose": pose_path}
             )
 
     def __len__(self):
@@ -145,12 +148,17 @@ class VideoDataset(Dataset):
         item = self.samples[idx]
         vid_path = item["video_path"]
         prompt = item["prompt"]
+        pose_path = item["pose"]
         video_tensor, _ = read_video(vid_path, self.target_vid_size, self.vid_data_type)
 
         # convert the pixel value from range [0, 1] to [-1, 1]
         video_tensor = video_tensor * 2 - 1.
 
-        return {"video": video_tensor, "prompt": prompt}
+        # load pose
+        pose = np.load(pose_path)
+        pose = torch.from_numpy(pose)
+
+        return {"video": video_tensor, "prompt": prompt, "pose": pose}
             
 class VideoDataModule(pl.LightningDataModule):
     def __init__(self, batch_size, num_workers=3, videos_root_dir=None, train_video_path_json="refl_videos.json", val_video_path_json="refl_videos.json", target_vid_size=(49, 704, 1280), vid_data_type='mp4'):
@@ -688,7 +696,7 @@ class ListSampler(Sampler):
         return len(self.indices)
 
 # ==========================
-# NADF: gradnorm + histogram logging helpers (copied from svd_nadf)
+# gradnorm + histogram logging helpers
 # ==========================
 def group_param_norms_by_transformer_block(param_norms, prefix_regex):
     """
