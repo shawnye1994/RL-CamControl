@@ -1,6 +1,75 @@
 import torch
 import torch.nn as nn
+import cv2
+import os
+from pathlib import Path
+from vggt.models.vggt import VGGT
+from vggt.utils.load_fn import load_and_preprocess_images
+from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
+def extract_all_frames(video_path, output_folder='frames'):
+    # Create output folder if it doesn't exist
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+    
+    # Open the video file
+    cap = cv2.VideoCapture(video_path)
+    
+    # Get video properties
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    
+    print(f"FPS: {fps}")
+    print(f"Total frames: {total_frames}")
+    
+    frame_count = 0
+    
+    while True:
+        # Read frame
+        success, frame = cap.read()
+        
+        if not success:
+            break
+        
+        # Save frame as image
+        frame_filename = os.path.join(output_folder, f'frame_{frame_count:04d}.jpg')
+        cv2.imwrite(frame_filename, frame)
+        
+        frame_count += 1
+        
+        if frame_count % 100 == 0:
+            print(f"Extracted {frame_count} frames...")
+    
+    cap.release()
+    print(f"Extraction complete! Total frames extracted: {frame_count}")
+
+def preprocess_video(vid_path, pretrained_vggt_path='facebook/VGGT-1B'):
+    if vid_path.endswith('.mp4'):
+        vid_name = os.path.splitext(os.path.basename(vid_path))[0]
+        frame_path = f'./{vid_name}_frames'
+        extract_all_frames(vid_path, output_folder=frame_path)
+        frame_list = [str(p) for p in list(Path(frame_path).glob('*.jpg'))]
+    else:
+        frame_list = [str(p) for p in list(Path(vid_path).glob('*.jpg'))]
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+    model = VGGT.from_pretrained(pretrained_vggt_path).to(device)
+
+    images = load_and_preprocess_images(frame_list).to(device)
+
+    with torch.no_grad():
+        with torch.cuda.amp.autocast(dtype=dtype):
+            if len(images.shape) == 4:
+                images = images.unsqueeze(0)
+            aggregated_tokens_list, patch_start_idx = model.aggregator(images)
+        # Predict Cameras
+        pose_enc = model.camera_head(aggregated_tokens_list)[-1]
+        # Extrinsic and intrinsic matrices, following OpenCV convention (camera from world)
+        extrinsics, intrinsics = pose_encoding_to_extri_intri(pose_enc, images.shape[-2:])
+        depth, depth_conf = model.depth_head(aggregated_tokens_list, images=images, patch_start_idx=patch_start_idx)
+
+    return extrinsics, intrinsics, depth, depth_conf
 
 class CamWarpReward(nn.Module):
     def __init__(self) -> None:
@@ -51,17 +120,6 @@ def warp_video(src_vid, tgt_pos):
     # TODO
     out_vid, warp_mask = None
     return out_vid, warp_mask
-
-def cam_pose_detection(vid):
-    """
-    Args:
-        vid: source video, (B, T, C, H, W), pixel value in range of [0, 1]
-    Return:
-        out_pose: detected camera pose: (B, T, 4, 4), target camera pose of each target video frame
-    """
-    # TODO
-    out_pose = None
-    return out_pose
 
 # TODO: Random video camera pose sampling
 def rand_cam_pose_sampling(init_pose):
