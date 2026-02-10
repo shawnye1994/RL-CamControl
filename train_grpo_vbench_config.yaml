@@ -1,0 +1,119 @@
+# --------------------------
+# WAN2.2 GRPO with VBench
+# --------------------------
+project_name: "WAN-VBench-GRPO"
+exp_name: "GRPO-VBench-Test"
+save_dir: "/gpfs/junlab/yexi24-postdoc/xiaoyang/RL_C/checkpoint"
+report_to: "tensorboard"
+seed: 42
+
+debug_mode: false
+# limit_train_batches: 16
+# limit_val_batches: 8
+
+num_nodes: 1
+gpus_per_node: 1
+use_tf32: true
+precision: "bf16"
+
+# Strategy
+use_deepspeed: true
+deepspeed_stage: 2
+cpu_offload: false
+use_flash_attention: true
+use_xformers: false
+use_gradient_checkpointing: true
+
+# WAN2.2 model
+pretrained_wan_path: "/gpfs-flash/junlab/yexi24-postdoc/xiaoyang/RL-C/RL-CamControl/models/Wan2.2-TI2V-5B-Diffusers"
+sigma_shift: 5
+max_sequence_length: 512
+
+# Data
+# 使用 VBenchDataset，这里只需要指定图片文件夹路径
+# 注意：代码中 VBenchDataset 不需要 json 文件，只需要 root_dir
+# 但 Trainer 初始化时可能还会读 json 参数，这里可以留空或填 dummy 路径，
+# 关键是修改 src/utils.py 里的 BufferVideoDataModule 调用 VBenchDataset
+videos_root_dir: "/gpfs-flash/junlab/yexi24-postdoc/xiaoyang/RL-C/RL-CamVbenchdebug/vbenchdebugdata"
+target_vid_size: [49, 480, 832]
+target_fps: 24
+vid_data_type: "jpg" # 图片格式
+num_workers: 8
+
+# --------------------------
+# Sampling config (ALIGNED with wan22_pipeline_config.yaml)
+# --------------------------
+sampling:
+  target_fps: 24
+  target_size: [49, 480, 832]
+  num_inference_steps: 20 # 稍微降低步数加快训练
+  guidance_scale: 5.0
+  negative_prompt: "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+
+# LoRA
+lora_adapter_name: "motion_lora"
+lora_precision: "bfloat16"
+lora_config:
+  r: 16
+  lora_alpha: 16
+  init_lora_weights: "gaussian"
+  target_modules: ["to_k", "to_q", "to_v", "to_out.0"]
+
+resume_from_checkpoint: null
+lora_checkpoint_every_n_epochs: 5
+
+# Optim
+optimizer: "adamw"
+lr: 5.0e-6 # 降低 LR，GRPO 比较敏感
+beta1: 0.9
+beta2: 0.99
+weight_decay: 0.01
+accum_grad_steps: 1
+gradient_clip: 0.5 # 加强裁剪
+scheduler: "constant_with_warmup"
+warmup_steps: 10
+max_epochs: 100
+
+# --------------------------
+# SHIFT buffer (latents)
+# --------------------------
+buffer_device: "cpu"
+batch_size: 1 # 每个 GPU 1 张图
+buffer_size: 1 # 根据 GPU 显存和内存调整，VBench 图片较少时可以设小一点
+passes_per_buffer: 3 # 每个 Buffer 训练多少轮
+buffer_video_downsample_ratio: 1
+
+# on-policy sampling for rewards (pipeline sampling)
+num_sample_videos_per_prompt: 2 # GRPO 每组采样数 (Group Size)
+sample_collect_group_size: 2 # 显存不够时分批采样
+
+# advantage
+advantage_norm_with_std: true # GRPO 推荐开启
+pos_adv_lambda: 1.0
+adv_clip_max: 5.0
+
+# GRPO Config
+use_grpo: true
+grpo_clip_range: 0.1 # 缩小 clip range 增加稳定性
+grpo_kl_beta: 0.02 # 增加 KL 惩罚防止飘太远
+
+# Validation (sampling is expensive; keep it sparse)
+val_check_interval: 1 # steps
+check_val_every_n_epoch: 5
+
+# --------------------------
+# Reward models
+# --------------------------
+train_reward_models: false
+vbench_cache_dir: "/gpfs-flash/junlab/yexi24-postdoc/vbench_cache_dir"
+torch_home: "/gpfs-flash/junlab/yexi24-postdoc/xiaoyang/Track4Gen/torch_cache"
+
+# ----- gradnorm logging -----
+log_grad_norm_every_steps: 10
+gradnorm_group_prefix_regex: "^(blocks\\.\\d+)\\."
+
+# ------ ant file system ------
+use_oss_save: false
+oss_bucket_name: "antsys-vilab"
+oss_bucket_user_folder: "yexi"
+delete_local_file_after_oss_upload: true
